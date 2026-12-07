@@ -1,0 +1,282 @@
+name: build-apk
+on: [push, workflow_dispatch]
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/setup-java@v4
+        with: {distribution: temurin, java-version: '17'}
+      - uses: gradle/actions/setup-gradle@v4
+        with: {gradle-version: '8.7'}
+      - name: Generate project
+        run: |
+          mkdir -p $(dirname settings.gradle.kts)
+          cat > settings.gradle.kts <<'EOF_X'
+          pluginManagement { repositories { google(); mavenCentral(); gradlePluginPortal() } }
+          dependencyResolutionManagement { repositories { google(); mavenCentral() } }
+          rootProject.name = "ThaiDub"
+          include(":app")
+          EOF_X
+          mkdir -p $(dirname build.gradle.kts)
+          cat > build.gradle.kts <<'EOF_X'
+          plugins {
+              id("com.android.application") version "8.5.2" apply false
+              id("org.jetbrains.kotlin.android") version "1.9.24" apply false
+          }
+          EOF_X
+          mkdir -p $(dirname gradle.properties)
+          cat > gradle.properties <<'EOF_X'
+          org.gradle.jvmargs=-Xmx2g
+          EOF_X
+          mkdir -p $(dirname app/build.gradle.kts)
+          cat > app/build.gradle.kts <<'EOF_X'
+          plugins { id("com.android.application"); id("org.jetbrains.kotlin.android") }
+          android {
+              namespace = "th.dub"
+              compileSdk = 34
+              defaultConfig { applicationId = "th.dub"; minSdk = 29; targetSdk = 34; versionCode = 1; versionName = "1.0" }
+              compileOptions { sourceCompatibility = JavaVersion.VERSION_17; targetCompatibility = JavaVersion.VERSION_17 }
+              kotlinOptions { jvmTarget = "17" }
+          }
+          EOF_X
+          mkdir -p $(dirname app/src/main/AndroidManifest.xml)
+          cat > app/src/main/AndroidManifest.xml <<'EOF_X'
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+              <uses-permission android:name="android.permission.INTERNET"/>
+              <uses-permission android:name="android.permission.RECORD_AUDIO"/>
+              <uses-permission android:name="android.permission.SYSTEM_ALERT_WINDOW"/>
+              <uses-permission android:name="android.permission.FOREGROUND_SERVICE"/>
+              <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PROJECTION"/>
+              <uses-permission android:name="android.permission.POST_NOTIFICATIONS"/>
+              <application android:label="Thai Dub" android:theme="@android:style/Theme.DeviceDefault">
+                  <activity android:name=".MainActivity" android:exported="true">
+                      <intent-filter>
+                          <action android:name="android.intent.action.MAIN"/>
+                          <category android:name="android.intent.category.LAUNCHER"/>
+                      </intent-filter>
+                  </activity>
+                  <service android:name=".CaptureService" android:exported="false"
+                      android:foregroundServiceType="mediaProjection"/>
+              </application>
+          </manifest>
+          EOF_X
+          mkdir -p $(dirname app/src/main/java/th/dub/MainActivity.kt)
+          cat > app/src/main/java/th/dub/MainActivity.kt <<'EOF_X'
+          package th.dub
+
+          import android.Manifest
+          import android.app.Activity
+          import android.content.Intent
+          import android.media.projection.MediaProjectionManager
+          import android.net.Uri
+          import android.os.Bundle
+          import android.provider.Settings
+          import android.widget.*
+
+          class MainActivity : Activity() {
+              override fun onCreate(b: Bundle?) {
+                  super.onCreate(b)
+                  val p = getSharedPreferences("p", 0)
+                  val l = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(40, 100, 40, 40) }
+                  val key = EditText(this).apply { hint = "API key (Groq: gsk_... / OpenAI: sk-...)"; setText(p.getString("key", "")) }
+                  val info = TextView(this).apply { text = "ซับไทยจาก อังกฤษ / จีน / ญี่ปุ่น / รัสเซีย"; setPadding(0, 20, 0, 20) }
+                  val start = Button(this).apply { text = "เริ่ม" }
+                  val stop = Button(this).apply { text = "หยุด" }
+                  l.addView(key); l.addView(info); l.addView(start); l.addView(stop)
+                  setContentView(l)
+                  start.setOnClickListener {
+                      p.edit().putString("key", key.text.toString().trim()).apply()
+                      if (!Settings.canDrawOverlays(this)) {
+                          startActivity(Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION, Uri.parse("package:$packageName")))
+                          Toast.makeText(this, "อนุญาตแสดงทับแอปอื่น แล้วกดเริ่มอีกครั้ง", Toast.LENGTH_LONG).show()
+                      } else {
+                          requestPermissions(arrayOf(Manifest.permission.RECORD_AUDIO, Manifest.permission.POST_NOTIFICATIONS), 1)
+                      }
+                  }
+                  stop.setOnClickListener { stopService(Intent(this, CaptureService::class.java)) }
+              }
+
+              override fun onRequestPermissionsResult(c: Int, perms: Array<out String>, res: IntArray) {
+                  if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) == 0) {
+                      val m = getSystemService(MediaProjectionManager::class.java)
+                      startActivityForResult(m.createScreenCaptureIntent(), 2)
+                  }
+              }
+
+              override fun onActivityResult(c: Int, r: Int, d: Intent?) {
+                  if (c == 2 && r == RESULT_OK && d != null) {
+                      startForegroundService(Intent(this, CaptureService::class.java).putExtra("code", r).putExtra("data", d))
+                      moveTaskToBack(true)
+                  }
+              }
+          }
+          EOF_X
+          mkdir -p $(dirname app/src/main/java/th/dub/CaptureService.kt)
+          cat > app/src/main/java/th/dub/CaptureService.kt <<'EOF_X'
+          package th.dub
+
+          import android.app.*
+          import android.content.Intent
+          import android.content.pm.ServiceInfo
+          import android.graphics.PixelFormat
+          import android.media.*
+          import android.media.projection.MediaProjection
+          import android.media.projection.MediaProjectionManager
+          import android.os.*
+          import android.view.*
+          import android.widget.TextView
+          import org.json.JSONArray
+          import org.json.JSONObject
+          import java.io.*
+          import java.net.*
+          import java.nio.*
+          import java.util.concurrent.Executors
+
+          class CaptureService : Service() {
+              @Volatile private var run = false
+              private var rec: AudioRecord? = null
+              private var tv: TextView? = null
+              private var prev = ""
+              private val ex = Executors.newSingleThreadExecutor()
+              private val ui = Handler(Looper.getMainLooper())
+              private val hide = Runnable { tv?.visibility = View.GONE }
+              private val junk = listOf("thank you for watching", "thanks for watching", "please subscribe",
+                  "字幕", "请不吝点赞", "ご視聴ありがとう", "Субтитры", "Продолжение следует", "Редактор субтитров")
+
+              override fun onBind(i: Intent?): IBinder? = null
+
+              override fun onStartCommand(i: Intent?, f: Int, s: Int): Int {
+                  if (i == null || run) return START_NOT_STICKY
+                  getSystemService(NotificationManager::class.java)
+                      .createNotificationChannel(NotificationChannel("dub", "Thai Subs", NotificationManager.IMPORTANCE_LOW))
+                  val n = Notification.Builder(this, "dub").setContentTitle("Thai Subs กำลังทำงาน")
+                      .setSmallIcon(android.R.drawable.ic_btn_speak_now).build()
+                  startForeground(1, n, ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION)
+
+                  val mp = getSystemService(MediaProjectionManager::class.java)
+                      .getMediaProjection(i.getIntExtra("code", 0), i.getParcelableExtra<Intent>("data")!!)
+                  mp.registerCallback(object : MediaProjection.Callback() { override fun onStop() { stopSelf() } }, null)
+
+                  val key = getSharedPreferences("p", 0).getString("key", "") ?: ""
+
+                  tv = TextView(this).apply {
+                      setTextColor(-1); setBackgroundColor(0xC0000000.toInt()); textSize = 18f
+                      setShadowLayer(4f, 0f, 0f, 0xFF000000.toInt())
+                      setPadding(24, 12, 24, 12); gravity = Gravity.CENTER; visibility = View.GONE
+                  }
+                  val lp = WindowManager.LayoutParams(
+                      -1, -2, WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
+                      WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE,
+                      PixelFormat.TRANSLUCENT
+                  ).apply { gravity = Gravity.BOTTOM; y = 220 }
+                  getSystemService(WindowManager::class.java).addView(tv, lp)
+
+                  val cfg = AudioPlaybackCaptureConfiguration.Builder(mp)
+                      .addMatchingUsage(AudioAttributes.USAGE_MEDIA)
+                      .addMatchingUsage(AudioAttributes.USAGE_GAME)
+                      .addMatchingUsage(AudioAttributes.USAGE_UNKNOWN)
+                      .excludeUid(android.os.Process.myUid()).build()
+                  val fmt = AudioFormat.Builder().setEncoding(AudioFormat.ENCODING_PCM_16BIT)
+                      .setSampleRate(16000).setChannelMask(AudioFormat.CHANNEL_IN_MONO).build()
+                  val r = AudioRecord.Builder().setAudioFormat(fmt)
+                      .setAudioPlaybackCaptureConfig(cfg).setBufferSizeInBytes(64000).build()
+                  rec = r; r.startRecording(); run = true
+
+                  Thread {
+                      val buf = ByteArrayOutputStream(); val tmp = ByteArray(4096)
+                      while (run) {
+                          val n2 = r.read(tmp, 0, tmp.size)
+                          if (n2 > 0) buf.write(tmp, 0, n2)
+                          if (buf.size() >= 192000) { // 6 วินาที
+                              val pcm = buf.toByteArray(); buf.reset()
+                              ex.execute { work(pcm, key) } // ทำทีละช่วง เรียงลำดับถูกต้อง
+                          }
+                      }
+                  }.start()
+                  return START_NOT_STICKY
+              }
+
+              private fun fld(bd: String, n: String, v: String) =
+                  "--$bd\r\nContent-Disposition: form-data; name=\"$n\"\r\n\r\n$v\r\n"
+
+              private fun work(pcm: ByteArray, key: String) {
+                  try {
+                      var s = 0.0
+                      for (j in 0 until pcm.size - 1 step 2) {
+                          val v = (pcm[j].toInt() and 255) or (pcm[j + 1].toInt() shl 8)
+                          s += v.toDouble() * v
+                      }
+                      if (Math.sqrt(s / (pcm.size / 2)) < 150) return // เงียบ ข้าม
+
+                      val h = ByteBuffer.allocate(44).order(ByteOrder.LITTLE_ENDIAN)
+                      h.put("RIFF".toByteArray()).putInt(36 + pcm.size).put("WAVEfmt ".toByteArray()).putInt(16)
+                          .putShort(1.toShort()).putShort(1.toShort()).putInt(16000).putInt(32000)
+                          .putShort(2.toShort()).putShort(16.toShort()).put("data".toByteArray()).putInt(pcm.size)
+                      val g = key.startsWith("gsk_")
+                      val base = if (g) "https://api.groq.com/openai/v1" else "https://api.openai.com/v1"
+                      val sm = if (g) "whisper-large-v3" else "gpt-4o-mini-transcribe"
+                      val ctx = prev.takeLast(200).replace("\r", " ").replace("\n", " ")
+                      val bd = "xBOUNDx"
+                      val t = JSONObject(call("$base/audio/transcriptions", key, "multipart/form-data; boundary=$bd") { o ->
+                          var head = fld(bd, "model", sm) + fld(bd, "temperature", "0")
+                          if (ctx.isNotBlank()) head += fld(bd, "prompt", ctx)
+                          head += "--$bd\r\nContent-Disposition: form-data; name=\"file\"; filename=\"a.wav\"\r\n" +
+                              "Content-Type: audio/wav\r\n\r\n"
+                          o.write(head.toByteArray())
+                          o.write(h.array()); o.write(pcm)
+                          o.write("\r\n--$bd--\r\n".toByteArray())
+                      }).optString("text").trim()
+                      if (t.length < 2 || junk.any { t.contains(it, true) }) return
+
+                      val sys = "You are a professional subtitle translator. The input is a transcript of speech in " +
+                          "English, Chinese, Japanese or Russian; it may begin or end mid-sentence. Translate it into " +
+                          "natural, accurate Thai subtitles. Rules: stay faithful to the meaning and never add information; " +
+                          "use simple everyday Thai that is easy to read quickly; keep proper names, brands and technical " +
+                          "terms in their commonly used form; keep it to at most two short lines; if the input is a " +
+                          "fragment, translate only what is there. Use the context only to resolve meaning, never " +
+                          "translate it. If the input is already Thai, return it unchanged. If it is meaningless noise, " +
+                          "reply exactly NONE. Output only the Thai subtitle."
+                      val usr = (if (prev.isNotBlank()) "Context (previous speech, do not translate):\n${prev.takeLast(200)}\n\n" else "") +
+                          "Translate this:\n$t"
+                      val body = JSONObject().put("model", if (g) "openai/gpt-oss-120b" else "gpt-4o-mini")
+                          .put("temperature", 0.2).put("messages", JSONArray()
+                              .put(JSONObject().put("role", "system").put("content", sys))
+                              .put(JSONObject().put("role", "user").put("content", usr)))
+                      if (g) body.put("reasoning_effort", "low")
+                      val th = JSONObject(call("$base/chat/completions", key, "application/json") {
+                          it.write(body.toString().toByteArray())
+                      }).getJSONArray("choices").getJSONObject(0).getJSONObject("message").getString("content").trim()
+                      prev = t
+                      if (th.isBlank() || th == "NONE") return
+                      show(th)
+                  } catch (e: Exception) { show("ผิดพลาด: ${e.message}") }
+              }
+
+              private fun call(url: String, key: String, ct: String, w: (OutputStream) -> Unit): String {
+                  val c = URL(url).openConnection() as HttpURLConnection
+                  c.requestMethod = "POST"; c.doOutput = true
+                  c.setRequestProperty("Authorization", "Bearer $key"); c.setRequestProperty("Content-Type", ct)
+                  c.outputStream.use(w)
+                  return c.inputStream.bufferedReader().readText()
+              }
+
+              private fun show(x: String) = ui.post {
+                  tv?.text = x; tv?.visibility = View.VISIBLE
+                  ui.removeCallbacks(hide); ui.postDelayed(hide, 7000)
+              }
+
+              override fun onDestroy() {
+                  run = false
+                  ex.shutdownNow()
+                  try { rec?.stop(); rec?.release() } catch (_: Exception) {}
+                  try { getSystemService(WindowManager::class.java).removeView(tv) } catch (_: Exception) {}
+                  super.onDestroy()
+              }
+          }
+          EOF_X
+      - run: gradle assembleDebug --no-daemon
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ThaiDub-apk
+          path: app/build/outputs/apk/debug/app-debug.apk
+          
